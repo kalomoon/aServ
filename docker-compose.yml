@@ -1,0 +1,93 @@
+# ============================================================
+# docker-compose.yml — 本地开发环境
+# ============================================================
+# 启动: docker compose up -d
+# 查看日志: docker compose logs -f app
+# 停止: docker compose down
+# 清除数据重建: docker compose down -v
+# ============================================================
+
+services:
+  # ── FastAPI 应用 ─────────────────────────────────────────────
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: auth-service
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env.dev
+    environment:
+      # 覆盖 .env.dev 中的 DATABASE_URL，指向 compose 内的 postgres 服务
+      - DATABASE_URL=postgresql+asyncpg://auth_user:auth_pass@postgres:5432/auth_db
+    volumes:
+      # 挂载源码实现热重载（仅开发环境）
+      - ./auth_module:/app/auth_module:ro
+    # 开发环境覆盖 CMD，启用 --reload
+    command: >
+      uvicorn auth_module.main:app
+      --host 0.0.0.0
+      --port 8000
+      --reload
+      --log-level debug
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - auth-network
+    restart: unless-stopped
+
+  # ── PostgreSQL 数据库 ────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: auth-postgres
+    ports:
+      # 暴露到本机便于开发调试（生产环境不应暴露）
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: auth_user
+      POSTGRES_PASSWORD: auth_pass
+      POSTGRES_DB: auth_db
+    volumes:
+      # 持久化数据，docker compose down 不会丢失数据
+      - postgres_data:/var/lib/postgresql/data
+    # 健康检查：确保数据库就绪后 app 才启动
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U auth_user -d auth_db"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    networks:
+      - auth-network
+    restart: unless-stopped
+
+  # ── Redis（可选：用于速率限制 / 缓存 / Session）────────────
+  # 当前版本暂未使用，后续接入速率限制时取消注释
+  # redis:
+  #   image: redis:7-alpine
+  #   container_name: auth-redis
+  #   ports:
+  #     - "6379:6379"
+  #   command: redis-server --maxmemory 128mb --maxmemory-policy allkeys-lru
+  #   volumes:
+  #     - redis_data:/data
+  #   healthcheck:
+  #     test: ["CMD", "redis-cli", "ping"]
+  #     interval: 5s
+  #     timeout: 3s
+  #     retries: 5
+  #   networks:
+  #     - auth-network
+  #   restart: unless-stopped
+
+volumes:
+  postgres_data:
+    driver: local
+  # redis_data:
+  #   driver: local
+
+networks:
+  auth-network:
+    driver: bridge

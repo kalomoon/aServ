@@ -1,0 +1,16 @@
+# ── 生产依赖 ──
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+sqlalchemy[asyncio]>=2.0.0
+asyncpg>=0.30.0
+pydantic[email]>=2.9.0
+pydantic-settings>=2.6.0
+passlib[bcrypt]>=1.7.4
+PyJWT>=2.9.0
+bcrypt>=4.0.0,<4.1
+alembic>=1.13.0
+structlog>=24.0.0
+slowapi>=0.1.9
+
+# ── 测试依赖（CI 使用 SQLite） ──
+aiosqlite>=0.20.0

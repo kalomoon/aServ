@@ -1,0 +1,51 @@
+# 版本控制
+.git
+.gitignore
+
+# Python 缓存和构建产物
+__pycache__
+*.py[cod]
+*$py.class
+*.egg-info
+dist
+build
+.eggs
+
+# 虚拟环境
+.venv
+venv
+env
+
+# IDE
+.vscode
+.idea
+*.swp
+*.swo
+
+# 测试和覆盖率
+.pytest_cache
+htmlcov
+.coverage
+coverage.xml
+
+# Docker 文件（避免递归）
+Dockerfile
+docker-compose*.yml
+.dockerignore
+
+# 文档（不需要进入镜像）
+*.md
+SPEC/
+
+# CI/CD 配置
+.github
+
+# 环境变量文件（安全：禁止打包敏感信息）
+.env
+.env.*
+
+# macOS
+.DS_Store
+
+# Alembic 版本文件（迁移脚本单独管理）
+# alembic/versions 需要保留在镜像中用于执行迁移

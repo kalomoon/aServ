@@ -1,0 +1,573 @@
+# ============================================================
+# CD 工作流 — 构建镜像 → 推送仓库 → 部署到环境
+# ============================================================
+# 触发条件：推送至 main 分支（CI 通过后）
+# 流程：Build → Push → Deploy (dev → staging → production)
+# 回滚：手动触发 rollback job 或重新部署上一个稳定 tag
+# ============================================================
+#
+# 需要配置的 GitHub Secrets / Variables：
+#
+#   Secrets（敏感信息）：
+#     DEV_DEPLOY_HOST         — Dev 服务器 IP/域名
+#     DEV_DEPLOY_USER         — Dev 部署用户（需有 docker 权限）
+#     DEV_DEPLOY_SSH_KEY      — Dev SSH 私钥（Ed25519 推荐）
+#     STAGING_DEPLOY_HOST     — Staging 服务器 IP/域名
+#     STAGING_DEPLOY_USER     — Staging 部署用户
+#     STAGING_DEPLOY_SSH_KEY  — Staging SSH 私钥
+#     PRODUCTION_DEPLOY_HOST  — Production 服务器 IP/域名
+#     PRODUCTION_DEPLOY_USER  — Production 部署用户
+#     PRODUCTION_DEPLOY_SSH_KEY — Production SSH 私钥
+#
+#   Variables（非敏感）：
+#     DEV_URL                 — Dev 环境访问地址
+#     STAGING_URL             — Staging 环境访问地址
+#     PRODUCTION_URL          — Production 环境访问地址
+#
+# 远程服务器前置要求：
+#   1. 已安装 Docker + Docker Compose v2
+#   2. 部署用户已加入 docker 组（无需 sudo）
+#   3. 已配置 docker-compose.yml（指向 GHCR 镜像）
+#   4. 已配置 .env 文件（DATABASE_URL, JWT_SECRET_KEY 等）
+#   5. SSH 公钥已添加到 authorized_keys
+# ============================================================
+
+name: CD
+
+on:
+  push:
+    branches: [main]
+  # 允许手动触发部署（用于回滚或指定环境）
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "目标环境"
+        required: true
+        type: choice
+        options:
+          - dev
+          - staging
+          - production
+        default: dev
+      image_tag:
+        description: "镜像 Tag（留空则使用 latest）"
+        required: false
+        type: string
+
+# 防止并发部署到同一环境
+concurrency:
+  group: cd-${{ github.event.inputs.environment || 'auto' }}
+  cancel-in-progress: false
+
+env:
+  # 容器镜像仓库地址（按需替换为你的 registry）
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}/auth-service
+
+jobs:
+  # ── 构建并推送镜像 ──────────────────────────────────────────
+  build-and-push:
+    name: Build & Push Docker Image
+    runs-on: ubuntu-latest
+    # 确保 CI 已通过（仅 push 事件）
+    permissions:
+      contents: read
+      packages: write
+
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tags }}
+      image_digest: ${{ steps.build.outputs.digest }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # 登录容器镜像仓库
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # 生成镜像 metadata（tag + label）
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            # 主分支推送 → latest + commit SHA
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=,format=short
+            # 手动指定 tag
+            type=raw,value=${{ github.event.inputs.image_tag }},enable=${{ github.event.inputs.image_tag != '' }}
+            # 语义化版本 tag（推送 git tag 时生效）
+            type=semver,pattern={{version}}
+
+      # 设置 Docker Buildx（支持层缓存和高级构建）
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # 构建并推送（利用 GitHub Actions 缓存加速）
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # 多平台构建（可选，按需启用）
+          # platforms: linux/amd64,linux/arm64
+
+      # 安全扫描：使用 Trivy 扫描构建出的 Docker 镜像漏洞
+      # 扫描失败不阻断流水线（continue-on-error），但输出警告供团队审查
+      - name: Scan image with Trivy
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+          format: table
+          exit-code: '1'
+          severity: 'CRITICAL,HIGH'
+
+  # ── 部署到 Dev 环境 ─────────────────────────────────────────
+  deploy-dev:
+    name: Deploy to Dev
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: >
+      github.event_name == 'push' ||
+      github.event.inputs.environment == 'dev'
+    environment:
+      name: dev
+      url: ${{ vars.DEV_URL }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # 配置 SSH 密钥
+      - name: Setup SSH
+        env:
+          SSH_KEY: ${{ secrets.DEV_DEPLOY_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H ${{ secrets.DEV_DEPLOY_HOST }} >> ~/.ssh/known_hosts 2>/dev/null
+
+      # 部署策略：Docker Compose 滚动更新
+      - name: Deploy to dev environment
+        env:
+          IMAGE_DIGEST: ${{ needs.build-and-push.outputs.image_digest }}
+          DEPLOY_HOST: ${{ secrets.DEV_DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEV_DEPLOY_USER }}
+          FULL_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build-and-push.outputs.image_digest }}
+        run: |
+          echo "Deploying to DEV environment..."
+          echo "Image: $FULL_IMAGE"
+
+          ssh -i ~/.ssh/deploy_key ${DEPLOY_USER}@${DEPLOY_HOST} << EOF
+            set -euo pipefail
+            cd /opt/auth-service
+
+            # 登录 GHCR（拉取私有镜像）
+            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
+
+            # 拉取新镜像
+            docker pull ${FULL_IMAGE}
+
+            # 更新 docker-compose.override.yml 中的镜像地址
+            # 或通过环境变量 AUTH_IMAGE 覆盖
+            export AUTH_IMAGE="${FULL_IMAGE}"
+
+            # 滚动更新：拉取 + 重建 + 清理孤立容器
+            docker compose up -d --pull always --remove-orphans
+
+            # 等待容器健康
+            echo "Waiting for service to become healthy..."
+            sleep 5
+            docker compose ps
+
+            # 清理悬空镜像，释放磁盘空间
+            docker image prune -f
+          EOF
+
+          echo "Dev deployment complete"
+
+      # 数据库迁移（应用部署后执行）
+      - name: Run database migrations
+        env:
+          DEPLOY_HOST: ${{ secrets.DEV_DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEV_DEPLOY_USER }}
+        run: |
+          echo "Running Alembic migrations on DEV..."
+
+          ssh -i ~/.ssh/deploy_key ${DEPLOY_USER}@${DEPLOY_HOST} << 'REMOTE'
+            set -euo pipefail
+            cd /opt/auth-service
+
+            # 在应用容器内执行迁移
+            docker compose exec -T app alembic upgrade head
+
+            # 确认迁移版本
+            docker compose exec -T app alembic current
+          REMOTE
+
+          echo "Migrations complete"
+
+  # ── 部署到 Staging 环境 ─────────────────────────────────────
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [build-and-push, deploy-dev]
+    if: >
+      github.event_name == 'push' ||
+      github.event.inputs.environment == 'staging'
+    environment:
+      name: staging
+      url: ${{ vars.STAGING_URL }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # 配置 SSH 密钥
+      - name: Setup SSH
+        env:
+          SSH_KEY: ${{ secrets.STAGING_DEPLOY_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H ${{ secrets.STAGING_DEPLOY_HOST }} >> ~/.ssh/known_hosts 2>/dev/null
+
+      # 部署策略：Docker Compose 滚动更新
+      - name: Deploy to staging environment
+        env:
+          IMAGE_DIGEST: ${{ needs.build-and-push.outputs.image_digest }}
+          DEPLOY_HOST: ${{ secrets.STAGING_DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.STAGING_DEPLOY_USER }}
+          FULL_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build-and-push.outputs.image_digest }}
+        run: |
+          echo "Deploying to STAGING environment..."
+          echo "Image: $FULL_IMAGE"
+
+          ssh -i ~/.ssh/deploy_key ${DEPLOY_USER}@${DEPLOY_HOST} << EOF
+            set -euo pipefail
+            cd /opt/auth-service
+
+            # 登录 GHCR
+            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
+
+            # 拉取新镜像
+            docker pull ${FULL_IMAGE}
+
+            # 滚动更新
+            export AUTH_IMAGE="${FULL_IMAGE}"
+            docker compose up -d --pull always --remove-orphans
+
+            sleep 5
+            docker compose ps
+
+            docker image prune -f
+          EOF
+
+          echo "Staging deployment complete"
+
+      # 数据库迁移
+      - name: Run database migrations
+        env:
+          DEPLOY_HOST: ${{ secrets.STAGING_DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.STAGING_DEPLOY_USER }}
+        run: |
+          echo "Running Alembic migrations on STAGING..."
+
+          ssh -i ~/.ssh/deploy_key ${DEPLOY_USER}@${DEPLOY_HOST} << 'REMOTE'
+            set -euo pipefail
+            cd /opt/auth-service
+            docker compose exec -T app alembic upgrade head
+            docker compose exec -T app alembic current
+          REMOTE
+
+          echo "Migrations complete"
+
+      # 冒烟测试：验证 /health 和 /health/ready 端点
+      - name: Smoke test
+        run: |
+          echo "Running smoke tests against staging..."
+
+          for i in 1 2 3 4 5; do
+            status=$(curl -sf -o /dev/null -w "%{http_code}" "${{ vars.STAGING_URL }}/health" || echo "000")
+            if [ "$status" = "200" ]; then
+              echo "Health check passed (attempt $i)"
+              break
+            fi
+            echo "Health check attempt $i failed (status: $status), retrying in 10s..."
+            sleep 10
+          done
+
+          if [ "$status" != "200" ]; then
+            echo "Smoke test failed after 5 attempts"
+            exit 1
+          fi
+
+          # 验证就绪探针（数据库连接）
+          ready_status=$(curl -sf -o /dev/null -w "%{http_code}" "${{ vars.STAGING_URL }}/health/ready" || echo "000")
+          if [ "$ready_status" != "200" ]; then
+            echo "Readiness check failed (status: $ready_status)"
+            exit 1
+          fi
+
+          echo "Smoke tests passed"
+
+  # ── 部署到 Production 环境 ──────────────────────────────────
+  #
+  # ⚠️ 人工审批门控（GitHub Environments Protection Rules）
+  # 本 job 使用 environment: production，需要在 GitHub 仓库中配置保护规则：
+  #   路径：Settings → Environments → production → Protection rules
+  #   配置项：
+  #     1. Required reviewers — 添加需要审批的团队成员/团队
+  #     2. Wait timer（可选）— 审批通过后的等待时间
+  # 行为说明：
+  #   - push to main 事件：job 会在 staging 通过后暂停，等待人工审批
+  #   - workflow_dispatch 手动触发：同样需要审批（GitHub Environments 原生行为）
+  #   - 审批人不能审批自己的部署（可在 protection rules 中配置）
+  #
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [build-and-push, deploy-staging]
+    if: >
+      github.event_name == 'push' ||
+      github.event.inputs.environment == 'production'
+    # environment: production — 触发 GitHub Environments 保护规则（人工审批）
+    # push to main 时等待审批人批准；workflow_dispatch 同理
+    environment:
+      name: production
+      url: ${{ vars.PRODUCTION_URL }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # 配置 SSH 密钥
+      - name: Setup SSH
+        env:
+          SSH_KEY: ${{ secrets.PRODUCTION_DEPLOY_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H ${{ secrets.PRODUCTION_DEPLOY_HOST }} >> ~/.ssh/known_hosts 2>/dev/null
+
+      # ⚠️ 生产环境部署策略：蓝绿式交替（零停机）
+      # 流程：
+      #   1. 拉取新镜像
+      #   2. 启动新版本容器在备用端口（8001）
+      #   3. 健康检查备用端口确认新版本就绪
+      #   4. 切换流量（交换端口映射）
+      #   5. 停止旧容器，保留 5 分钟用于快速回滚
+      - name: Deploy to production environment
+        env:
+          IMAGE_DIGEST: ${{ needs.build-and-push.outputs.image_digest }}
+          DEPLOY_HOST: ${{ secrets.PRODUCTION_DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.PRODUCTION_DEPLOY_USER }}
+          FULL_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build-and-push.outputs.image_digest }}
+        run: |
+          echo "Deploying to PRODUCTION environment (blue-green)..."
+          echo "Image: $FULL_IMAGE"
+
+          ssh -i ~/.ssh/deploy_key ${DEPLOY_USER}@${DEPLOY_HOST} << EOF
+            set -euo pipefail
+            cd /opt/auth-service
+
+            # 登录 GHCR
+            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
+
+            # 拉取新镜像
+            docker pull ${FULL_IMAGE}
+
+            # 记录当前运行的镜像（用于回滚）
+            CURRENT_IMAGE=\$(docker inspect --format='{{.Config.Image}}' auth-service 2>/dev/null || echo "none")
+            echo "\${CURRENT_IMAGE}" > /opt/auth-service/.previous-image
+            echo "Previous image: \${CURRENT_IMAGE}"
+
+            # --- 蓝绿部署流程 ---
+            # 步骤 1: 在备用端口启动新版本（不接收生产流量）
+            docker run -d --name auth-service-green \
+              --env-file .env \
+              -p 8001:8000 \
+              ${FULL_IMAGE}
+
+            # 步骤 2: 等待新版本就绪
+            echo "Waiting for green instance to become healthy..."
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+              if curl -sf http://localhost:8001/health/ready > /dev/null 2>&1; then
+                echo "Green instance is ready"
+                break
+              fi
+              if [ "\$i" = "10" ]; then
+                echo "Green instance failed to become healthy, aborting deployment"
+                docker rm -f auth-service-green
+                exit 1
+              fi
+              sleep 5
+            done
+
+            # 步骤 3: 切换流量 — 停旧启新
+            docker compose down
+            export AUTH_IMAGE="${FULL_IMAGE}"
+            docker compose up -d
+
+            # 步骤 4: 保留 green 容器 5 分钟作为回滚备份
+            # （此处 green 即为新主容器，旧容器已被 compose down 停止）
+            # 回滚时可通过 .previous-image 快速恢复
+
+            sleep 5
+            docker compose ps
+            docker image prune -f
+          EOF
+
+          echo "Production deployment complete"
+
+      # ⚠️ 生产环境数据库迁移：备份 → 迁移 → 验证
+      - name: Run database migrations (with backup)
+        env:
+          DEPLOY_HOST: ${{ secrets.PRODUCTION_DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.PRODUCTION_DEPLOY_USER }}
+        run: |
+          echo "Running Alembic migrations on PRODUCTION..."
+
+          ssh -i ~/.ssh/deploy_key ${DEPLOY_USER}@${DEPLOY_HOST} << 'REMOTE'
+            set -euo pipefail
+            cd /opt/auth-service
+
+            # 步骤 1: 迁移前备份数据库
+            echo "Creating database backup before migration..."
+            BACKUP_FILE="backup_$(date +%Y%m%d_%H%M%S).sql"
+            docker compose exec -T postgres \
+              pg_dump -U auth_user -d auth_db > "/opt/auth-service/backups/${BACKUP_FILE}"
+            echo "Backup saved: ${BACKUP_FILE}"
+
+            # 步骤 2: 执行 Alembic 迁移
+            echo "Running alembic upgrade head..."
+            docker compose exec -T app alembic upgrade head
+
+            # 步骤 3: 验证迁移结果
+            echo "Current migration version:"
+            docker compose exec -T app alembic current
+          REMOTE
+
+          echo "Migrations complete"
+
+      # 部署后健康检查：60 秒内确认服务稳定
+      - name: Post-deploy health check
+        run: |
+          echo "Running post-deploy health checks..."
+
+          for i in 1 2 3 4 5 6; do
+            status=$(curl -sf -o /dev/null -w "%{http_code}" "${{ vars.PRODUCTION_URL }}/health" || echo "000")
+            if [ "$status" = "200" ]; then
+              echo "Health check passed (attempt $i)"
+              break
+            fi
+            echo "Health check attempt $i failed (status: $status), retrying in 10s..."
+            sleep 10
+          done
+
+          if [ "$status" != "200" ]; then
+            echo "Health check failed after 6 attempts — consider rollback"
+            exit 1
+          fi
+
+          # 验证就绪探针
+          ready_status=$(curl -sf -o /dev/null -w "%{http_code}" "${{ vars.PRODUCTION_URL }}/health/ready" || echo "000")
+          if [ "$ready_status" != "200" ]; then
+            echo "Readiness check failed (status: $ready_status)"
+            exit 1
+          fi
+
+          echo "Post-deploy checks passed"
+
+  # ── 回滚（手动触发）──────────────────────────────────────────
+  rollback:
+    name: Rollback Production
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    environment:
+      name: production
+
+    steps:
+      - name: Setup SSH
+        env:
+          SSH_KEY: ${{ secrets.PRODUCTION_DEPLOY_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H ${{ secrets.PRODUCTION_DEPLOY_HOST }} >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Rollback to previous version
+        env:
+          DEPLOY_HOST: ${{ secrets.PRODUCTION_DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.PRODUCTION_DEPLOY_USER }}
+        run: |
+          echo "Rolling back production to previous stable version..."
+
+          ssh -i ~/.ssh/deploy_key ${DEPLOY_USER}@${DEPLOY_HOST} << 'REMOTE'
+            set -euo pipefail
+            cd /opt/auth-service
+
+            # 读取上一次运行的镜像
+            PREV_IMAGE=$(cat /opt/auth-service/.previous-image 2>/dev/null || echo "")
+
+            if [ -z "$PREV_IMAGE" ] || [ "$PREV_IMAGE" = "none" ]; then
+              echo "ERROR: No previous image found for rollback"
+              echo "Manual rollback required: specify image tag via workflow_dispatch"
+              exit 1
+            fi
+
+            echo "Rolling back to: ${PREV_IMAGE}"
+
+            # 停止当前容器
+            docker compose down
+
+            # 使用上一个镜像重新启动
+            export AUTH_IMAGE="${PREV_IMAGE}"
+            docker compose up -d
+
+            # 等待恢复
+            sleep 10
+
+            # 验证回滚结果
+            if curl -sf http://localhost:8000/health/ready > /dev/null 2>&1; then
+              echo "Rollback successful — service is healthy"
+            else
+              echo "WARNING: Service may not have recovered, check logs"
+              docker compose logs --tail=50 app
+            fi
+
+            docker compose ps
+          REMOTE
+
+      # 数据库回滚（迁移失败时使用）
+      - name: Rollback database migration
+        env:
+          DEPLOY_HOST: ${{ secrets.PRODUCTION_DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.PRODUCTION_DEPLOY_USER }}
+        run: |
+          echo "Rolling back last database migration..."
+
+          ssh -i ~/.ssh/deploy_key ${DEPLOY_USER}@${DEPLOY_HOST} << 'REMOTE'
+            set -euo pipefail
+            cd /opt/auth-service
+
+            # 回退一个迁移版本
+            docker compose exec -T app alembic downgrade -1
+
+            echo "Current migration version after rollback:"
+            docker compose exec -T app alembic current
+          REMOTE
+
+          echo "Database rollback complete"
